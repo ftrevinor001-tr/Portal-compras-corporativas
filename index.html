@@ -389,6 +389,20 @@ ul.dups .dif{color:var(--muted);font-size:11.5px;margin-top:1px}
 .mz.on{border-color:var(--c);box-shadow:0 0 0 2px color-mix(in srgb,var(--c) 22%,transparent)}
 .mz.cero{background:var(--surface-2);color:var(--muted);font-weight:500}
 .mz small{display:block;font-size:9.5px;font-weight:600;opacity:.75;margin-top:3px}
+.mtz.ancha{table-layout:fixed}
+.mtz.ancha td.lab,.mtz.ancha th.lab{width:210px}
+.mtz th.tot,.mtz td.tot{width:72px;text-align:right;padding-right:4px;
+  font-variant-numeric:tabular-nums;color:var(--ink-2);font-weight:650}
+.mtz td.tot{font-size:13px}
+.mtz tr.totrow td.lab{color:var(--ink-2);font-weight:600}
+.mtz tr.totrow .mz{padding:7px 2px 6px;font-size:14px}
+.mtz tr.totrow td{border-top:1px solid var(--line);padding-top:8px}
+.comprarb{white-space:nowrap;display:inline-flex;align-items:center;gap:7px}
+.comprarb .chipn{font-size:11px;font-weight:700;background:var(--surface-2);
+  border:1px solid var(--line);border-radius:20px;padding:1px 7px;font-variant-numeric:tabular-nums}
+.comprarb.on{border-color:var(--st-good);color:var(--st-good);
+  background:color-mix(in srgb,var(--st-good) 9%,var(--surface))}
+.comprarb.on .chipn{border-color:color-mix(in srgb,var(--st-good) 40%,transparent)}
 /* lista de compra */
 .compra{display:flex;flex-direction:column;gap:0}
 .cp{display:grid;grid-template-columns:auto 1fr auto auto;gap:4px 12px;align-items:center;
@@ -726,14 +740,10 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
     <span class="basedesc" id="baseDesc"></span>
   </div>
   <div class="areabar hidden" id="areas"></div>
-  <div id="alerta"></div>
   <div class="kpis" id="kpis"></div>
 
   <!-- lo que un comprador necesita para decidir hoy -->
-  <div class="grid2b">
-    <div class="panel soft" id="panelMatriz"></div>
-    <div class="panel soft" id="panelCompra"></div>
-  </div>
+  <div class="panel soft" id="panelMatriz" style="margin-bottom:16px"></div>
 
   <details class="masgraf"><summary>Ver gráficas de tendencia</summary>
   <div class="grid2">
@@ -763,7 +773,6 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
     <select id="fMar"><option value="">Todas las marcas</option></select>
     <select id="fSub"><option value="">Todos los subgrupos</option></select>
     <select id="fCls" class="hidden"><option value="">Todas las clasificaciones</option></select>
-    <button class="btn" id="soloProp" aria-pressed="false">🛒 Sólo por comprar</button>
     <button class="btn" id="clear">Limpiar</button>
     <button class="btn" id="xls" title="Baja a Excel las claves que se ven ahora, con los filtros aplicados">⬇ Excel</button>
     <span class="chip" id="count"></span>
@@ -1714,31 +1723,52 @@ const fmtN = (v,d=0) => v===null||v===undefined||!isFinite(v) ? "—"
 function buildFilters(){
   const fc=$("fCat"); fc.length=1;
   CATS.forEach(c=>{ const o=document.createElement("option"); o.value=c.key; o.textContent=c.label; fc.appendChild(o); });
-  const fill=(el,key)=>{
-    el.length=1;
-    [...new Set(ROWS.map(r=>r[key]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"es")).forEach(v=>{
-      const o=document.createElement("option"); o.value=v; o.textContent=v; el.appendChild(o);
-    });
-  };
   const fb=$("fBuy"), fm=$("fMar"), fs=$("fSub"), fl=$("fCls");
-  fill(fb,"buy"); fill(fm,"mar"); fill(fs,"sub");
-  // clasificación: sólo se muestra si alguna clave la trae
-  const clases=[...new Set(ROWS.map(r=>r.clase).filter(Boolean))].sort();
-  fl.innerHTML=`<option value="">Todas las clasificaciones</option>`+
-    clases.map(c=>`<option value="${esc(c)}">${esc((CLASES[c]&&CLASES[c].etiqueta)||c)}</option>`).join("");
-  fl.classList.toggle("hidden", clases.length===0);
   fc.onchange=()=>{state.cat=fc.value; renderAll();};
-  fb.onchange=()=>{state.buy=fb.value; renderAll();};
-  fm.onchange=()=>{state.mar=fm.value; renderAll();};
-  fs.onchange=()=>{state.sub=fs.value; renderAll();};
-  fl.onchange=()=>{state.cls=fl.value; renderAll();};
+  fb.onchange=()=>{state.buy=fb.value; cascada(); renderAll();};
+  fm.onchange=()=>{state.mar=fm.value; cascada(); renderAll();};
+  fs.onchange=()=>{state.sub=fs.value; cascada(); renderAll();};
+  fl.onchange=()=>{state.cls=fl.value; cascada(); renderAll();};
   $("q").oninput=e=>{state.q=e.target.value.trim().toLowerCase(); renderTable();};
-  $("soloProp").onclick=()=>{ state.only = state.only==="comprar" ? "" : "comprar"; renderAll(); };
   $("clear").onclick=()=>{
     state.cat=state.buy=state.mar=state.sub=state.cls=state.q=state.only="";
-    fc.value=fb.value=fm.value=fs.value=fl.value=""; $("q").value=""; renderAll();
+    fc.value=""; $("q").value=""; cascada(); renderAll();
   };
+  cascada();
   pintaAreas();
+}
+
+/* ---- filtros en cascada ----
+   Cada lista ofrece sólo lo que existe con los OTROS filtros ya puestos: si
+   eliges a GABRIEL, las marcas y subgrupos se reducen a los suyos. Cada opción
+   trae entre paréntesis cuántas claves quedarían. Si la selección actual deja
+   de existir, se suelta sola en lugar de dejar la tabla vacía sin explicación. */
+function cascada(){
+  const campos = [
+    {el:"fBuy", k:"buy", st:"buy", todos:"Todos los compradores"},
+    {el:"fMar", k:"mar", st:"mar", todos:"Todas las marcas"},
+    {el:"fSub", k:"sub", st:"sub", todos:"Todos los subgrupos"},
+    {el:"fCls", k:"clase", st:"cls", todos:"Todas las clasificaciones"}
+  ];
+  // filas que pasan todos los filtros MENOS el que se está pintando
+  const salvo = omitir => ROWS.filter(r =>
+    (!AREA || (r.area||"INSUMOS")===AREA) &&
+    campos.every(c => c.st===omitir || !state[c.st] || (r[c.k]||"")===state[c.st]));
+
+  for(const c of campos){
+    const el = $(c.el); if(!el) continue;
+    const base = salvo(c.st);
+    const vals = [...new Set(base.map(r=>r[c.k]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"es"));
+    // si lo seleccionado ya no existe con los demás filtros, se suelta
+    if(state[c.st] && !vals.includes(state[c.st])) state[c.st] = "";
+    const etiq = v => (c.k==="clase" && CLASES[v]) ? CLASES[v].etiqueta : v;
+    el.innerHTML = `<option value="">${c.todos}</option>` + vals.map(v=>{
+      const n = base.filter(r=>(r[c.k]||"")===v).length;
+      return `<option value="${esc(v)}"${state[c.st]===v?" selected":""}>${esc(etiq(v))} (${n})</option>`;
+    }).join("");
+    el.value = state[c.st] || "";
+    if(c.k==="clase") el.classList.toggle("hidden", vals.length===0);
+  }
 }
 
 /* ---- barra de área: Todo / Insumos / Refacciones ---- */
@@ -1757,8 +1787,7 @@ function pintaAreas(){
     AREA=b.dataset.area;
     // los filtros de marca/subgrupo/comprador pueden no aplicar a la otra área
     state.buy=state.mar=state.sub=state.cls="";
-    ["fBuy","fMar","fSub","fCls"].forEach(id=>{ const e=$(id); if(e) e.value=""; });
-    pintaAreas(); renderAll();
+    cascada(); pintaAreas(); renderAll();
   });
 }
 function filtered(){
@@ -1807,8 +1836,7 @@ const legendFor = cats => cats.map(c=>
 ).join("");
 
 /* ============ render maestro ============ */
-function renderAll(){ renderAlerta(); renderKpis(); renderMatriz(); renderCompra();
-                      renderTrend(); renderMonths(); renderTable(); }
+function renderAll(){ renderKpis(); renderMatriz(); renderTrend(); renderMonths(); renderTable(); }
 
 /* ================= matriz clasificación × estatus =================
    Lo que pidió Fernando: ver el semáforo partido por clasificación.
@@ -1836,24 +1864,58 @@ function renderMatriz(){
   };
   const total = g => base.filter(r=>campo(r)===g.k).length;
 
+  // fila de totales por estatus: el mismo semáforo de las tarjetas, pero clicable
+  const totCat = c => base.filter(r=>rCat(r)===c.key).length;
+  const totOn  = c => !state.cls && !AREA && state.cat===c.key;
+
   el.innerHTML = `
-    <h3>Semáforo por ${usaClase?"clasificación":"área"}</h3>
-    <p class="cap">Clic en cualquier número para ver esas claves en la tabla.</p>
-    <table class="mtz"><thead><tr><th class="lab"></th>
+    <div class="phead">
+      <div>
+        <h3>Semáforo por ${usaClase?"clasificación":"área"}</h3>
+        <p class="cap">Clic en cualquier número para ver esas claves en la tabla. Clic otra vez para soltar el filtro.</p>
+      </div>
+      <button class="btn comprarb" id="mzComprar">🛒 Qué comprar <span class="chipn">${base.filter(r=>rProp(r)>0).length}</span></button>
+    </div>
+    <table class="mtz ancha"><thead><tr><th class="lab"></th>
       ${cats.map(c=>`<th title="${esc(c.desc||c.label)}">${c.icon}<br>${esc(c.corto)}</th>`).join("")}
+      <th class="tot">Total</th>
     </tr></thead><tbody>
       ${grupos.map(g=>`<tr>
-        <td class="lab">${esc(g.lab)} <small>${total(g)} claves${g.sub?" · "+esc(g.sub):""}</small></td>
+        <td class="lab">${esc(g.lab)} <small>${g.sub?esc(g.sub):"&nbsp;"}</small></td>
         ${cats.map(c=>celda(g,c)).join("")}
+        <td class="tot">${total(g)}</td>
       </tr>`).join("")}
+      <tr class="totrow">
+        <td class="lab">Todas <small>&nbsp;</small></td>
+        ${cats.map(c=>`<td><button class="mz${totCat(c)?"":" cero"}${totOn(c)?" on":""}"
+            style="--c:${cssv(c.css)}" data-g="__TODAS__" data-c="${c.key}"
+            title="${c.label}: ${totCat(c)} claves">${totCat(c)}</button></td>`).join("")}
+        <td class="tot">${base.length}</td>
+      </tr>
     </tbody></table>`;
+
+  const bc = $("mzComprar");
+  if(bc) bc.onclick = ()=>{
+    state.only = state.only==="comprar" ? "" : "comprar";
+    state.cat=""; const fc=$("fCat"); if(fc) fc.value="";
+    renderAll();
+    document.querySelector(".tblwrap")?.scrollIntoView({behavior:"smooth", block:"start"});
+  };
+  if(bc) bc.classList.toggle("on", state.only==="comprar");
 
   el.querySelectorAll(".mz").forEach(b=>b.onclick=()=>{
     const g=b.dataset.g, c=b.dataset.c;
-    const yaEsta = (usaClase ? state.cls===g : AREA===g) && state.cat===c;
-    if(usaClase){ state.cls = yaEsta ? "" : g; const f=$("fCls"); if(f) f.value=state.cls; }
-    else { AREA = yaEsta ? "" : g; pintaAreas(); }
-    state.cat = yaEsta ? "" : c; const fc=$("fCat"); if(fc) fc.value=state.cat;
+    if(g==="__TODAS__"){            // fila de totales: sólo mueve el estatus
+      const ya = !state.cls && !AREA && state.cat===c;
+      state.cat = ya ? "" : c;
+      if(!ya){ state.cls=""; const f=$("fCls"); if(f) f.value=""; }
+    }else{
+      const yaEsta = (usaClase ? state.cls===g : AREA===g) && state.cat===c;
+      if(usaClase){ state.cls = yaEsta ? "" : g; const f=$("fCls"); if(f) f.value=state.cls; }
+      else { AREA = yaEsta ? "" : g; pintaAreas(); }
+      state.cat = yaEsta ? "" : c;
+    }
+    const fc=$("fCat"); if(fc) fc.value=state.cat;
     renderAll();
     document.querySelector(".tblwrap")?.scrollIntoView({behavior:"smooth", block:"start"});
   });
@@ -1866,63 +1928,7 @@ const kpiBaseSinClase = () => ROWS.filter(r=>
   (!state.sub || r.sub===state.sub)
 );
 
-/* ================= qué comprar hoy =================
-   El orden es el del dolor: primero lo que ya está en cero, luego lo que se
-   acaba antes. Los días que quedan dicen más que la cobertura en meses. */
-function renderCompra(){
-  const el = $("panelCompra"); if(!el) return;
-  const urg = r => rCat(r)==="FALTANTE" ? -1 : (rMeses(r)===null ? 9e9 : rMeses(r)*30);
-  const lista = kpiBase().filter(r=>rProp(r)>0)
-    .sort((a,b)=> urg(a)-urg(b) || (rProp(b)||0)-(rProp(a)||0));
-  const top = lista.slice(0,12);
-  const totalClaves = lista.length;
-  const compradores = [...new Set(lista.map(r=>r.buy).filter(Boolean))];
-
-  const dias = r => {
-    if(rCat(r)==="FALTANTE") return `<span class="dred">agotado</span><small>hoy</small>`;
-    const d = rMeses(r)===null ? null : Math.round(rMeses(r)*30);
-    if(d===null) return `<span class="dgry">—</span>`;
-    const cls = d<=15 ? "dred" : (d<=45 ? "dyel" : "dgry");
-    return `<span class="${cls}">${fmtN(d)}</span><small>días</small>`;
-  };
-
-  el.innerHTML = `
-    <h3>Qué comprar${AREA?" · "+AREA.charAt(0)+AREA.slice(1).toLowerCase():""}</h3>
-    <p class="cap">Ordenado por lo que se acaba primero. Cantidad sugerida en unidad mínima.</p>
-    ${top.length ? `<div class="compra">${top.map(r=>{
-      const c = CATMAP[rCat(r)];
-      return `<div class="cp clic-cp" data-id="${esc(r.id)}" title="Ver el detalle de esta clave">
-        <span class="cpi" style="color:${cssv(c.css)}">${c.icon}</span>
-        <span class="cpd"><b>${esc(r.id)}</b> ${esc((r.desc||"").replace(/^XX\*+/,"").slice(0,46))}</span>
-        <span class="cpdias">${dias(r)}</span>
-        <span class="cpq">${fmtN(rProp(r))}<small>${esc(uniLabel(r.uni, rProp(r)))}</small></span>
-        <span class="cpm">${r.clase?`<span>${esc(claseDe(r).etiqueta)}</span>`:""}
-          <span>existencia ${fmtN(r.exi)}</span>
-          <span>consumo ${fmtN(rCons(r))}/mes</span>
-          ${r.buy?`<span>${esc(r.buy)}</span>`:""}</span>
-      </div>`;}).join("")}</div>
-      <div class="cpfoot">
-        <span>${totalClaves} clave${totalClaves===1?"":"s"} por comprar${compradores.length>1?` · ${compradores.length} compradores`:""}</span>
-        <button class="btn" id="verCompra">Ver todas en la tabla</button>
-      </div>`
-    : `<div class="note">No hay nada que comprar con los filtros actuales. 🎉</div>`}`;
-
-  const vc = $("verCompra");
-  if(vc) vc.onclick = ()=>{ state.only="comprar"; state.cat=""; const fc=$("fCat"); if(fc) fc.value="";
-    renderAll(); document.querySelector(".tblwrap")?.scrollIntoView({behavior:"smooth", block:"start"}); };
-  el.querySelectorAll(".clic-cp").forEach(d=>d.onclick=()=>{
-    const id=d.dataset.id;
-    ABIERTAS.add(id); state.q=id.toLowerCase(); const q=$("q"); if(q) q.value=id;
-    renderTable(); document.querySelector(".tblwrap")?.scrollIntoView({behavior:"smooth", block:"start"});
-  });
-}
 function updateCount(){
-  const n = kpiBase().filter(r=>rProp(r)>0).length, b = $("soloProp");
-  if(b){
-    b.setAttribute("aria-pressed", state.only==="comprar");
-    b.classList.toggle("on", state.only==="comprar");
-    b.textContent = `🛒 Sólo por comprar (${n})`;
-  }
   $("count").textContent = `${filtered().length} de ${ROWS.length} claves`;
 }
 
