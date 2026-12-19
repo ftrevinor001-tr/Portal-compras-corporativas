@@ -391,6 +391,14 @@ td.panel-td{padding:0 !important;background:var(--raised) !important;border-bott
 .segb2{font:inherit;font-size:12px;font-weight:600;cursor:pointer;border:0;background:transparent;
   color:var(--ink-2);padding:4px 11px;border-radius:6px}
 .segb2.on{background:var(--surface);color:var(--series-1);box-shadow:0 1px 3px rgba(15,30,51,.10)}
+/* barra de área: Todo / Insumos / Refacciones */
+.areabar{display:inline-flex;gap:3px;background:var(--surface-2);border:1px solid var(--line);
+  border-radius:9px;padding:3px;margin-bottom:14px}
+.areabar .segb2{padding:6px 14px;font-size:13px;display:inline-flex;align-items:center;gap:7px}
+.areabar .chipn{font-size:11px;font-weight:600;color:var(--muted);background:var(--surface);
+  border:1px solid var(--line);border-radius:20px;padding:1px 7px;font-variant-numeric:tabular-nums}
+.areabar .segb2.on .chipn{color:var(--series-1);border-color:color-mix(in srgb,var(--series-1) 35%,transparent)}
+td.col-clase{font-size:11.5px;font-weight:600;color:var(--ink-2);white-space:nowrap}
 .expgrid{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:18px;align-items:start}
 @media(max-width:1150px){.expgrid{grid-template-columns:1fr}}
 .ov{overflow-x:auto}
@@ -671,6 +679,7 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
     </div>
     <span class="basedesc" id="baseDesc"></span>
   </div>
+  <div class="areabar hidden" id="areas"></div>
   <div id="alerta"></div>
   <div class="kpis" id="kpis"></div>
 
@@ -699,6 +708,7 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
     <select id="fBuy"><option value="">Todos los compradores</option></select>
     <select id="fMar"><option value="">Todas las marcas</option></select>
     <select id="fSub"><option value="">Todos los subgrupos</option></select>
+    <select id="fCls" class="hidden"><option value="">Todas las clasificaciones</option></select>
     <button class="btn" id="soloProp" aria-pressed="false">🛒 Sólo por comprar</button>
     <button class="btn" id="clear">Limpiar</button>
     <button class="btn" id="xls" title="Baja a Excel las claves que se ven ahora, con los filtros aplicados">⬇ Excel</button>
@@ -751,6 +761,10 @@ let META = null;   // {archivo, hoja, headers, mapa, filas, claves, origen}
 let AOA = null, HOJA = "";   // snapshot crudo, para poder publicarlo al repo
 let PROP_CALC = {A:false, P:false, nA:0, nP:0};
 let MENSUAL = null;   // {hoja, meses:["2025-01",...], filas:{clave:[v|null,...]}, ultimo:"2026-09"}
+/* Catálogo de claves (hoja "SKU Compras Corporativas"): dice qué claves se
+   analizan y con qué parámetros. Manda sobre lo que traiga el corte. */
+let SKU = null;       // {clave:{area, clase, buy, lead, obj, desc, uni}}
+let AREA = "";        // filtro de área: "" = todas, "INSUMOS", "REFACCIONES"
 
 /* ======================================================================
    Parámetros del cálculo. El portal ya NO usa las columnas de estatus,
@@ -762,6 +776,21 @@ const REGLAS = {
   riesgoFactorEntrega: 2.1,   // riesgo si cobertura < 2.1 × tiempo de entrega
   sobreMargen: 0.5            // sobre inventario si cobertura > objetivo + 0.5
 };
+
+/* Umbrales por clasificación.  Las refacciones cargan mucha más cobertura que
+   los insumos — es la naturaleza de una refacción — así que la regla de insumos
+   las mandaría a sobre inventario en masa.  Cada clase define:
+     riesgoMeses : riesgo si la cobertura baja de tantos meses
+                   (si es null, se usa riesgoFactorEntrega × tiempo de entrega)
+     sobreMeses  : sobre inventario si la cobertura pasa de tantos meses
+                   (si es null, se usa inventario objetivo + sobreMargen)
+   Para agregar una clase nueva (MEDIA, BAJA...) basta un renglón aquí. */
+const CLASES = {
+  "SAGRADO": {riesgoMeses: 3.0,  sobreMeses: 9,  etiqueta:"Sagrado", desc:"No puede faltar: se va a riesgo antes y tolera más inventario"},
+  "ALTA":    {riesgoMeses: 2.1,  sobreMeses: 16, etiqueta:"Alta",    desc:"Rotación alta de refacciones"}
+};
+const UMBRAL_DEFAULT = {riesgoMeses: null, sobreMeses: null, etiqueta:"Sin clase", desc:"Sin clasificación: se usa la regla general"};
+const claseDe = r => (r && r.clase && CLASES[r.clase]) ? CLASES[r.clase] : UMBRAL_DEFAULT;
 function reglasTexto(){
   return `Promedio de los últimos <b>N</b> meses cerrados, donde <b>N = inventario objetivo</b>
     de cada clave. El pronóstico toma los mismos N meses empezando el mes en curso
@@ -816,15 +845,22 @@ function ventana(eff, iniMes, n, idx){
   }
   return xs.length ? {prom: xs.reduce((a,b)=>a+b,0)/xs.length, n:xs.length, meses} : null;
 }
-function clasifica(meses, cons, entr, obj, exi){
+function clasifica(meses, cons, entr, obj, exi, clase){
   if(cons===null) return null;              // sin historia en ese periodo
   // Existencia en cero es FALTANTE, aunque ese periodo no registre consumo.
   // Antes ganaba "sin consumo" y escondía claves que de verdad están agotadas.
   if(!(exi>0))    return "FALTANTE";
   if(cons===0)    return "SINCONSUMO";
   if(!meses)      return "FALTANTE";
-  if(meses < REGLAS.riesgoFactorEntrega*(entr||0)) return "RIESGO";
-  if(meses > (obj||0)+REGLAS.sobreMargen)          return "SOBREINVENTARIO";
+  // Los umbrales dependen de la clasificación; si la clase no fija los suyos,
+  // se usa la regla general (la misma que han tenido los insumos).
+  const u = (clase && CLASES[clase]) ? CLASES[clase] : UMBRAL_DEFAULT;
+  const limRiesgo = (u.riesgoMeses !== null && u.riesgoMeses !== undefined)
+                      ? u.riesgoMeses : REGLAS.riesgoFactorEntrega*(entr||0);
+  const limSobre  = (u.sobreMeses  !== null && u.sobreMeses  !== undefined)
+                      ? u.sobreMeses  : (obj||0)+REGLAS.sobreMargen;
+  if(meses < limRiesgo) return "RIESGO";
+  if(meses > limSobre)  return "SOBREINVENTARIO";
   return "OPTIMO";
 }
 /* recalcula consumo, cobertura, estatus y propuesta de una fila usando la hoja mensual */
@@ -851,8 +887,8 @@ function recalcula(r){
   r.consP = P ? Math.round(P.prom*10)/10 : null;
   r.mesesA = A ? (A.prom===0 ? null : (r.exi||0)/A.prom) : null;
   r.mesesP = P ? (P.prom===0 ? null : (r.exi||0)/P.prom) : null;
-  r.catA = clasifica(r.mesesA, r.consA, r.lead, r.obj, r.exi) || "SINHISTORIA";
-  r.catP = clasifica(r.mesesP, r.consP, r.lead, r.obj, r.exi) || "SINHISTORIA";
+  r.catA = clasifica(r.mesesA, r.consA, r.lead, r.obj, r.exi, r.clase) || "SINHISTORIA";
+  r.catP = clasifica(r.mesesP, r.consP, r.lead, r.obj, r.exi, r.clase) || "SINHISTORIA";
   r.propA = r.consA ? propuesta(r.obj, r.lead, r.consA, r.exi) : (r.consA===0 ? 0 : null);
   r.propP = r.consP ? propuesta(r.obj, r.lead, r.consP, r.exi) : (r.consP===0 ? 0 : null);
   r.calc = {N, A, P, iniA, iniP, cierre, eff};
@@ -867,7 +903,7 @@ function propuesta(obj, lead, cons, exi){
 const rProp = r => BASE==="A" ? r.propA : r.propP;
 const DATOS_URL = "datos.json";
 let sortKey="cat", sortDir=1;
-const state = {cat:"", buy:"", mar:"", sub:"", q:"", only:""};
+const state = {cat:"", buy:"", mar:"", sub:"", cls:"", q:"", only:""};
 /* escenario activo: "A" = antecedente (4 meses anteriores), "P" = pronóstico (mismos 4 meses del año pasado) */
 let BASE = "A";
 const ESC = {
@@ -997,7 +1033,47 @@ function ingest(wb){
      mensual sin que una carga de Excel los pise con datos viejos. */
   const mNueva = leeMensual(wb);
   if(mNueva) MENSUAL = mNueva;
+  const sNueva = leeSKU(wb);
+  if(sNueva) SKU = sNueva;
   return ingestAOA(aoa, hoja, wb.SheetNames);
+}
+
+/* ---- hoja "SKU Compras Corporativas": el catálogo de claves ----
+   Dice qué claves se analizan, de qué área son, quién las compra, con qué
+   parámetros y con qué clasificación. Es la autoridad: si el corte trae otro
+   comprador o otro objetivo para la misma clave, gana lo que diga esta hoja. */
+function leeSKU(wb){
+  const nom = wb.SheetNames.find(n => norm(n).startsWith("SKUCOMPRAS"));
+  if(!nom) return null;
+  const aoa = XLSX.utils.sheet_to_json(wb.Sheets[nom], {header:1, defval:null, blankrows:false});
+  if(!aoa || aoa.length < 2) return null;
+  const N = aoa[0].map(norm);
+  const col = (...alts) => { for(const a of alts){ const i=N.findIndex(h=>h.startsWith(a)); if(i>=0) return i; } return -1; };
+  const cId = col("ID","CLAVE","IDARTICULO");
+  if(cId < 0) return null;
+  const c = {
+    desc: col("DESCRIPCION"), area: col("ESTATUSDECOMPRA","ESTATUSCOMPRA"),
+    uni:  col("UM","UNIDAD"), buy: col("COMPRADOR"),
+    lead: col("TIEMPODEENTREGA"), obj: col("INVENTARIOOBJETIVO"),
+    clase:col("CLASIFICACIONABC","CLASIFICACION","ABC")
+  };
+  const out = {};
+  for(let i=1;i<aoa.length;i++){
+    const r = aoa[i]; if(!r) continue;
+    const id = r[cId]; if(id===null||id===undefined||String(id).trim()==="") continue;
+    const txt = k => c[k]>=0 ? String(r[c[k]]??"").trim() : "";
+    const cl = txt("clase").toUpperCase();
+    out[String(id).trim()] = {
+      desc: txt("desc"),
+      area: (txt("area").toUpperCase().startsWith("REFACC") ? "REFACCIONES" : "INSUMOS"),
+      uni:  txt("uni"), buy: txt("buy"),
+      lead: c.lead>=0 ? num(r[c.lead]) : null,
+      obj:  c.obj >=0 ? num(r[c.obj])  : null,
+      // "None" y vacío son lo mismo: sin clasificar
+      clase: (cl && cl !== "NONE" && cl !== "NULL") ? cl : ""
+    };
+  }
+  return Object.keys(out).length ? {hoja:nom, filas:out, claves:Object.keys(out).length} : null;
 }
 
 /* ---- hoja de consumo mes a mes ---- */
@@ -1046,18 +1122,63 @@ function armaMensual(aoa, nom){
   if(!ultimo) return null;
   return {hoja:nom, meses:M, idx, filas, ultimo, claves:Object.keys(filas).length};
 }
+/* Aplica el catálogo (hoja SKU) a las filas del corte y, si una clave del
+   catálogo no viene en el último corte, la agrega con la existencia que trae
+   el datos.json (la del kardex). Así las refacciones aparecen desde el primer
+   día, antes de que empiecen a acumularse en el Stock. */
+function aplicaSKU(all){
+  if(!SKU) { all.forEach(r => { r.clase = r.clase||""; r.area = r.area||"INSUMOS"; }); return; }
+  const cat = SKU.filas;
+  for(const r of all){
+    const s = cat[r.id];
+    if(!s){ r.clase = ""; r.area = r.area || "INSUMOS"; continue; }
+    r.clase = s.clase;
+    r.area  = s.area;
+    if(s.buy)  r.buy  = s.buy;
+    if(s.uni && !r.uni) r.uni = s.uni;
+    if(s.lead !== null && s.lead !== undefined) r.lead = s.lead;
+    if(s.obj  !== null && s.obj  !== undefined) r.obj  = s.obj;
+  }
+  // claves del catálogo que todavía no están en el corte más reciente
+  const fechas = [...new Set(all.map(r=>r.fecha))].sort();
+  const ult = fechas[fechas.length-1];
+  if(!ult) return;
+  const yaHay = new Set(all.filter(r=>r.fecha===ult).map(r=>r.id));
+  const exKardex = (MENSUAL && MENSUAL.existencias) ? MENSUAL.existencias : null;
+  let agregadas = 0;
+  for(const id of Object.keys(cat)){
+    if(yaHay.has(id)) continue;
+    const s = cat[id];
+    const e = exKardex ? exKardex[id] : undefined;
+    if(e === undefined) continue;        // sin existencia conocida, no la inventamos
+    all.push({fecha:ult, id, desc:s.desc||"", lead:s.lead, obj:s.obj, est:s.area,
+              uni:s.uni||"", cont:"", exi:+e||0, mar:"", sub:"", buy:s.buy||"",
+              clase:s.clase, area:s.area,
+              consA:null, mesesA:null, catA:null, propA:null,
+              consP:null, mesesP:null, catP:null, propP:null});
+    agregadas++;
+  }
+  SKU.agregadas = agregadas;
+}
+
 function ingestAOA(aoa, hoja, hojas){
   if(!aoa || !aoa.length) return alert("La hoja está vacía.");
   AOA = aoa; HOJA = hoja;
   const M = mapCols(aoa[0]);
   META = Object.assign(META||{}, {hoja, headers:aoa[0].map(h=>String(h??"")), mapa:M, hojas:hojas||[hoja]});
-  if(M.catA===undefined && M.catP===undefined) return alert('No encontré la columna de estatus ("Estatus Ant." o "Personalizado").');
+  /* El archivo ya no trae columnas de estatus: el portal las calcula. Sólo se
+     exigen si NO hay hoja mensual con qué calcular. */
+  if(M.catA===undefined && M.catP===undefined && !MENSUAL)
+    return alert('Este archivo no trae columnas de estatus y tampoco hay consumos cargados.\n\n'+
+                 'Corre «Actualizar consumos» para generar el datos.json, o carga ese datos.json aquí.');
+  if(M.id===undefined)
+    return alert('No encontré la columna de clave (ID / CLAVE / IDARTICULO) en la hoja "'+hoja+'".');
 
   const all = [];
   for(let i=1;i<aoa.length;i++){
     const r = aoa[i]; if(!r) continue;
     const id = M.id!==undefined ? r[M.id] : null;
-    const catA = catOf(r[M.catA]);
+    const catA = M.catA!==undefined ? catOf(r[M.catA]) : null;
     const catP = M.catP!==undefined ? catOf(r[M.catP]) : null;
     if(id===null||id===undefined||id==="") continue;
     if(!catA && !catP && !MENSUAL) continue;
@@ -1084,7 +1205,10 @@ function ingestAOA(aoa, hoja, hojas){
       propP: M.propP !==undefined?num(r[M.propP]) :null
     });
   }
-  if(!all.length) return alert("No encontré filas con estatus válido (Estatus Ant. / Personalizado).");
+  if(!all.length) return alert("No encontré claves en la hoja \""+hoja+"\".");
+
+  /* --- el catálogo manda: área, clasificación, comprador y parámetros --- */
+  aplicaSKU(all);
 
   DATES = [...new Set(all.map(r=>r.fecha))].sort();
   LATEST = DATES[DATES.length-1];
@@ -1147,8 +1271,12 @@ function aplicaJson(d, origen){
                           filas:d.mensual.filas, ultimo, claves:Object.keys(d.mensual.filas).length,
                           // el generador escribe los ceros: una celda vacía es "no hay dato"
                           cerosExplicitos: !!d.mensual.ceros_explicitos,
-                          incompletos: d.mensual.incompletos || null};
+                          incompletos: d.mensual.incompletos || null,
+                          // existencia que trae el kardex de refacciones
+                          existencias: d.mensual.existencias || null};
   }
+  // catálogo de claves: al leer del repo no hay Excel, viene aquí
+  SKU = (d.sku && d.sku.filas && Object.keys(d.sku.filas).length) ? d.sku : SKU;
   return ingestAOA(d.filas, d.hoja || "Stock_compras acumulado", d.hojas);
 }
 
@@ -1351,7 +1479,10 @@ function jsonDatos(){
        vuelve a tratar la celda vacía como cero y se pierden los meses sin dato */
     mensual: MENSUAL ? {hoja:MENSUAL.hoja, meses:MENSUAL.meses, filas:MENSUAL.filas,
                         ceros_explicitos: !!MENSUAL.cerosExplicitos,
-                        incompletos: MENSUAL.incompletos || {}} : null
+                        incompletos: MENSUAL.incompletos || {},
+                        existencias: MENSUAL.existencias || {}} : null,
+    /* el catálogo también viaja: sin él se pierden área y clasificación */
+    sku: SKU ? {hoja:SKU.hoja, filas:SKU.filas} : null
   });
 }
 function descargarJson(){
@@ -1525,18 +1656,46 @@ function buildFilters(){
       const o=document.createElement("option"); o.value=v; o.textContent=v; el.appendChild(o);
     });
   };
-  const fb=$("fBuy"), fm=$("fMar"), fs=$("fSub");
+  const fb=$("fBuy"), fm=$("fMar"), fs=$("fSub"), fl=$("fCls");
   fill(fb,"buy"); fill(fm,"mar"); fill(fs,"sub");
+  // clasificación: sólo se muestra si alguna clave la trae
+  const clases=[...new Set(ROWS.map(r=>r.clase).filter(Boolean))].sort();
+  fl.innerHTML=`<option value="">Todas las clasificaciones</option>`+
+    clases.map(c=>`<option value="${esc(c)}">${esc((CLASES[c]&&CLASES[c].etiqueta)||c)}</option>`).join("");
+  fl.classList.toggle("hidden", clases.length===0);
   fc.onchange=()=>{state.cat=fc.value; renderAll();};
   fb.onchange=()=>{state.buy=fb.value; renderAll();};
   fm.onchange=()=>{state.mar=fm.value; renderAll();};
   fs.onchange=()=>{state.sub=fs.value; renderAll();};
+  fl.onchange=()=>{state.cls=fl.value; renderAll();};
   $("q").oninput=e=>{state.q=e.target.value.trim().toLowerCase(); renderTable();};
   $("soloProp").onclick=()=>{ state.only = state.only==="comprar" ? "" : "comprar"; renderAll(); };
   $("clear").onclick=()=>{
-    state.cat=state.buy=state.mar=state.sub=state.q=state.only="";
-    fc.value=fb.value=fm.value=fs.value=""; $("q").value=""; renderAll();
+    state.cat=state.buy=state.mar=state.sub=state.cls=state.q=state.only="";
+    fc.value=fb.value=fm.value=fs.value=fl.value=""; $("q").value=""; renderAll();
   };
+  pintaAreas();
+}
+
+/* ---- barra de área: Todo / Insumos / Refacciones ---- */
+function pintaAreas(){
+  const el=$("areas"); if(!el) return;
+  const hay=[...new Set(ROWS.map(r=>r.area||"INSUMOS"))];
+  if(hay.length<2){ el.classList.add("hidden"); AREA=""; return; }
+  el.classList.remove("hidden");
+  const op=[["","Todo"],["INSUMOS","Insumos"],["REFACCIONES","Refacciones"]]
+    .filter(([v])=>!v || hay.includes(v));
+  el.innerHTML=op.map(([v,t])=>{
+    const n=ROWS.filter(r=>r.fecha===LATEST && (!v || (r.area||"INSUMOS")===v)).length;
+    return `<button class="segb2${AREA===v?" on":""}" data-area="${v}">${t} <span class="chipn">${n}</span></button>`;
+  }).join("");
+  el.querySelectorAll("button").forEach(b=>b.onclick=()=>{
+    AREA=b.dataset.area;
+    // los filtros de marca/subgrupo/comprador pueden no aplicar a la otra área
+    state.buy=state.mar=state.sub=state.cls="";
+    ["fBuy","fMar","fSub","fCls"].forEach(id=>{ const e=$(id); if(e) e.value=""; });
+    pintaAreas(); renderAll();
+  });
 }
 function filtered(){
   return kpiBase().filter(r=>
@@ -1546,8 +1705,12 @@ function filtered(){
                 || r.mar.toLowerCase().includes(state.q) || r.sub.toLowerCase().includes(state.q))
   );
 }
-/* base para KPIs: respeta todos los filtros menos la categoría (para poder comparar) */
+/* base para KPIs: respeta todos los filtros menos la categoría (para poder comparar).
+   El área y la clasificación entran aquí para que las tarjetas y las gráficas
+   también se recalculen al cambiarlas. */
 const kpiBase = () => ROWS.filter(r=>
+  (!AREA       || (r.area||"INSUMOS")===AREA) &&
+  (!state.cls  || (r.clase||"")===state.cls) &&
   (!state.buy || r.buy===state.buy) &&
   (!state.mar || r.mar===state.mar) &&
   (!state.sub || r.sub===state.sub)
@@ -1805,6 +1968,7 @@ const COLS = [
   {k:"catP",  t:"Estatus", g:"P"},
   {k:"obj",   t:"Obj.", cls:"num"},
   {k:"lead",  t:"T.entr.", cls:"num", n:1},
+  {k:"clase", t:"Clasif."},
   {k:"buy",   t:"Comprador"},
   {k:"mar",   t:"Marca"},
   {k:"sub",   t:"Subgrupo"},
@@ -1874,6 +2038,7 @@ function renderTable(){
       <td class="gP${BASE==="P"?" act":""}">${pill(r.catP, BASE==="P")}${mk}</td>
       <td class="num">${fmtN(r.obj)}</td>
       <td class="num">${fmtN(r.lead,1)}</td>
+      <td class="col-clase"${r.clase?` title="${esc(claseDe(r).desc)}"`:""}>${r.clase?esc(claseDe(r).etiqueta):"—"}</td>
       <td>${esc(r.buy)}</td>
       <td>${esc(r.mar)}</td>
       <td>${esc(r.sub)}</td>
@@ -2075,19 +2240,22 @@ function exportXLSX(){
     "Consumo Ant.","Meses inv. Ant.","Estatus Ant.",
     "Consumo Pron.","Meses inv. Pron.","Estatus Pron.",
     "Cambia de estatus","Empeora con pronóstico",
-    "Inventario objetivo","Tiempo de entrega","Comprador","Marca","Subgrupo",
+    "Inventario objetivo","Tiempo de entrega","Área","Clasificación",
+    "Comprador","Marca","Subgrupo",
     "Propuesta Ant.","Propuesta Pron.","Corte"];
   const aoa = [head].concat(rows.map(r=>[
     r.id, r.desc, n(r.exi), r.uni,
     n(r.consA), n(r.mesesA===null?null:Math.round(r.mesesA*10)/10), lab(r.catA),
     n(r.consP), n(r.mesesP===null?null:Math.round(r.mesesP*10)/10), lab(r.catP),
     cambia(r)?"Sí":"No", empeora(r)?"Sí":"No",
-    n(r.obj), n(r.lead), r.buy||"", r.mar||"", r.sub||"",
+    n(r.obj), n(r.lead), r.area||"", (r.clase ? claseDe(r).etiqueta : ""),
+    r.buy||"", r.mar||"", r.sub||"",
     n(r.propA), n(r.propP), r.fecha
   ]));
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws["!cols"] = [{wch:9},{wch:46},{wch:11},{wch:13},{wch:12},{wch:14},{wch:16},
                  {wch:13},{wch:15},{wch:16},{wch:17},{wch:21},{wch:17},{wch:16},
+                 {wch:13},{wch:14},
                  {wch:18},{wch:16},{wch:20},{wch:14},{wch:15},{wch:12}];
   ws["!autofilter"] = {ref: XLSX.utils.encode_range({s:{r:0,c:0},e:{r:aoa.length-1,c:head.length-1}})};
   ws["!freeze"] = {xSplit:2, ySplit:1};
