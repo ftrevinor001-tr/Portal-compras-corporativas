@@ -54,6 +54,7 @@ import glob
 import hashlib
 import json
 import os
+import pickle
 import re
 import sys
 import zipfile
@@ -402,6 +403,75 @@ def nom_alm(k):
     return a if (not s or s == a) else f"{a} / {s}"
 
 
+# --------------------------------------------------------------------------
+# MEMORIA ENTRE CORRIDAS
+# --------------------------------------------------------------------------
+# De cada movimiento solo se guarda lo que el resto del proceso usa.  Guardar
+# el diccionario completo haria el archivo de memoria enorme sin ganar nada.
+I_HUELLA, I_CLAVE, I_MES, I_SAL, I_MOV, I_ALM, I_SUB, I_DESC, I_UNI, I_AREA, I_EXI = range(11)
+ARCHIVO_CACHE = ".memoria_consumos.pkl"
+VERSION_CACHE = 2
+
+
+def _compacta(reg):
+    # sys.intern: las mismas descripciones, unidades y almacenes se repiten
+    # cientos de miles de veces.  Internadas, el archivo de memoria guarda cada
+    # texto UNA vez en lugar de una por movimiento (de 187 MB a ~25 MB).
+    it = sys.intern
+    return (
+        huella(reg),
+        it(reg["CLAVE"]),
+        it(mes_de(reg["FECHA"])),
+        reg.get("SALIDA") or 0.0,
+        it(reg.get("MOVIMIENTO") or ""),
+        it(reg.get("NOMBRE ALMACEN") or ""),
+        it(reg.get("NOMBRE SUB ALMACEN") or ""),
+        it(str(reg["DESCRIPCION"]).strip()) if reg.get("DESCRIPCION") else "",
+        it(str(reg["UNIDAD"]).strip()) if reg.get("UNIDAD") else "",
+        it(reg.get("AREA") or "INSUMOS"),
+        reg.get("EXISTENCIA"),
+    )
+
+
+def _ruta_cache(base):
+    """La memoria NO va en la carpeta de trabajo: es un archivo grande y de
+    usar y tirar, y ahi OneDrive lo sincronizaria cada vez. Va en la carpeta
+    temporal del usuario, con el nombre atado a la carpeta base."""
+    import tempfile
+    sello = hashlib.blake2b(os.path.abspath(base).encode("utf8"), digest_size=8).hexdigest()
+    return os.path.join(tempfile.gettempdir(), f"consumos_{sello}.pkl")
+
+
+def cargar_cache(base):
+    for ruta in (_ruta_cache(base), os.path.join(base, ARCHIVO_CACHE)):
+        try:
+            with open(ruta, "rb") as f:
+                d = pickle.load(f)
+            if d.get("version") == VERSION_CACHE:
+                return d.get("archivos", {})
+        except Exception:
+            continue
+    return {}
+
+
+def guardar_cache(base, archivos):
+    # si quedo una memoria vieja dentro de la carpeta de trabajo, se limpia
+    viejo = os.path.join(base, ARCHIVO_CACHE)
+    if os.path.exists(viejo):
+        try: os.remove(viejo)
+        except OSError: pass
+    try:
+        with open(_ruta_cache(base), "wb") as f:
+            pickle.dump({"version": VERSION_CACHE, "archivos": archivos}, f, protocol=4)
+    except OSError:
+        pass
+
+
+def mes_en_curso():
+    h = datetime.date.today()
+    return f"{h.year:04d}-{h.month:02d}"
+
+
 def procesar(base, desde=None):
     carpetas = sorted(glob.glob(os.path.join(base, "Insumos_*")))
     carpetas = [c for c in carpetas if os.path.isdir(c)]
@@ -430,42 +500,79 @@ def procesar(base, desde=None):
                 if not os.path.basename(ruta).startswith("~$"):
                     tareas.append((carpeta, ruta, leer_kardex_a))
 
+    # ---- memoria entre corridas ----
+    # Leer los kardex es lo lento (son decenas de archivos de XML). Pero mes a
+    # mes casi todos siguen igual: lo unico nuevo es el kardex que acabas de
+    # bajar. Asi que se guarda lo ya leido de cada archivo y se vuelve a leer
+    # solo el que cambio de fecha o de tamaño. La deduplicacion se rehace
+    # completa cada vez (es barata), asi que el resultado es identico.
+    cache = cargar_cache(base)
+    cache_nuevo = {}
+    releidos = 0
+
     existencia_kardex = {}
     area_clave = {}
     for carpeta, ruta, lector in tareas:
         nombre = os.path.basename(ruta)
-        regs, aviso = lector(ruta)
+        try:
+            st = os.stat(ruta)
+            firma = (int(st.st_mtime), st.st_size)
+        except OSError:
+            firma = None
+        guardado = cache.get(ruta)
+        if guardado and firma and guardado.get("firma") == list(firma):
+            regs, aviso = guardado["regs"], None
+            marca = "cache "
+        else:
+            crudos, aviso = lector(ruta)
+            regs = [_compacta(r) for r in crudos] if not aviso else []
+            marca = "leido "
+            releidos += 1
         if aviso:
             por_archivo.append((os.path.basename(carpeta), nombre, 0, 0, aviso))
             print(f"  AVISO  {nombre[:70]:<70} {aviso}", flush=True)
             continue
+        if firma:
+            cache_nuevo[ruta] = {"firma": list(firma), "regs": regs}
         nuevos = 0
-        for reg in regs:
+        for t in regs:
             # La existencia del RP03-04-A es el stock del articulo a la fecha de
             # consulta: va igual en todos sus renglones, asi que basta leerla.
-            if reg.get("AREA") == "REFACCIONES":
-                area_clave[reg["CLAVE"]] = "REFACCIONES"
-                e = reg.get("EXISTENCIA")
-                if e is not None:
-                    existencia_kardex[reg["CLAVE"]] = e
+            if t[I_AREA] == "REFACCIONES":
+                area_clave[t[I_CLAVE]] = "REFACCIONES"
+                if t[I_EXI] is not None:
+                    existencia_kardex[t[I_CLAVE]] = t[I_EXI]
             else:
-                area_clave.setdefault(reg["CLAVE"], "INSUMOS")
-            h = huella(reg)
-            if h in vistos:
+                area_clave.setdefault(t[I_CLAVE], "INSUMOS")
+            if t[I_HUELLA] in vistos:
                 if len(muestras_dup) < 400:
-                    muestras_dup.append((nombre, reg))
+                    muestras_dup.append((nombre, t))
                 continue
-            vistos.add(h)
-            reg["_archivo"] = nombre
-            unicos.append(reg)
+            vistos.add(t[I_HUELLA])
+            unicos.append(t)
             nuevos += 1
         por_archivo.append((os.path.basename(carpeta), nombre,
                             len(regs), nuevos, None))
-        print(f"  leido  {nombre[:70]:<70} filas={len(regs):>7,}  nuevas={nuevos:>7,}",
+        print(f"  {marca} {nombre[:70]:<70} filas={len(regs):>7,}  nuevas={nuevos:>7,}",
               flush=True)
 
+    guardar_cache(base, cache_nuevo)
+    print(f"\n  archivos releidos: {releidos} de {len(tareas)}"
+          f"{'  (el resto salio de la memoria de la corrida anterior)' if releidos < len(tareas) else ''}")
+
     if desde:
-        unicos = [r for r in unicos if mes_de(r["FECHA"]) >= desde]
+        unicos = [t for t in unicos if t[I_MES] >= desde]
+
+    # El mes en curso va a la mitad por definicion: ni se reporta como mes
+    # incompleto ni se escribe en la hoja.  El portal solo promedia meses
+    # cerrados, asi que incluirlo solo servia para pedir un kardex que no hace
+    # falta.  (Decision de Fernando, dic 2026.)
+    corte_mes = mes_en_curso()
+    antes = len(unicos)
+    unicos = [t for t in unicos if t[I_MES] < corte_mes]
+    if antes != len(unicos):
+        print(f"  (se ignoran {antes-len(unicos):,} movimientos de {corte_mes}: "
+              f"el mes en curso siempre va incompleto)")
 
     # ---- cobertura: que almacen/sub almacen trae cada mes ----
     # Se revisa a nivel SUB ALMACEN, no de almacen.  Un almacen puede estar
@@ -473,8 +580,8 @@ def procesar(base, desde=None):
     # de COSAS PEQUEÑAS, que tiene dos (COSAS PEQUEÑAS y ALMACEN PAPELERIA) y
     # nunca vienen en el mismo kardex.
     cobertura = collections.defaultdict(collections.Counter)
-    for r in unicos:
-        cobertura[mes_de(r["FECHA"])][(r["NOMBRE ALMACEN"], r["NOMBRE SUB ALMACEN"])] += 1
+    for t in unicos:
+        cobertura[t[I_MES]][(t[I_ALM], t[I_SUB])] += 1
 
     meses = sorted(cobertura)
     almacenes = sorted({a for c in cobertura.values() for a in c})
@@ -494,16 +601,16 @@ def procesar(base, desde=None):
     consumo = collections.defaultdict(lambda: collections.defaultdict(float))
     descrip, unidad = {}, {}
     almacenes_clave = collections.defaultdict(collections.Counter)
-    for r in unicos:
-        if MOVIMIENTOS_CONSUMO is not None and r["MOVIMIENTO"] not in MOVIMIENTOS_CONSUMO:
+    for t in unicos:
+        if MOVIMIENTOS_CONSUMO is not None and t[I_MOV] not in MOVIMIENTOS_CONSUMO:
             continue
-        c = r["CLAVE"]
-        consumo[c][mes_de(r["FECHA"])] += r["SALIDA"]
-        if r["DESCRIPCION"]:
-            descrip.setdefault(c, str(r["DESCRIPCION"]).strip())
-        if r["UNIDAD"]:
-            unidad.setdefault(c, str(r["UNIDAD"]).strip())
-        almacenes_clave[c][(r["NOMBRE ALMACEN"], r["NOMBRE SUB ALMACEN"])] += 1
+        c = t[I_CLAVE]
+        consumo[c][t[I_MES]] += t[I_SAL]
+        if t[I_DESC]:
+            descrip.setdefault(c, t[I_DESC])
+        if t[I_UNI]:
+            unidad.setdefault(c, t[I_UNI])
+        almacenes_clave[c][(t[I_ALM], t[I_SUB])] += 1
 
     # Una clave puede moverse en mas de un almacen.  El mes se considera
     # incompleto para esa clave si falta CUALQUIERA de los almacenes donde
@@ -687,14 +794,15 @@ def escribir_excel(R, ruta):
 
     # ---------- Duplicados (muestra) ----------
     ws4 = wb.create_sheet("Duplicados (muestra)")
-    ws4.append(["ARCHIVO"] + IDENTIDAD + ["OBSERVACIONES"])
+    ws4.append(["ARCHIVO", "CLAVE", "DESCRIPCION", "MES", "SALIDA",
+                "MOVIMIENTO", "ALMACEN", "SUB ALMACEN"])
     for c in ws4[1]:
         c.fill, c.font = enc, encf
-    for nom, reg in R["muestras_dup"][:400]:
-        ws4.append([nom] + [
-            reg["FECHA"].strftime("%Y-%m-%d %H:%M") if c == "FECHA" else reg.get(c)
-            for c in IDENTIDAD] + [reg.get("OBSERVACIONES")])
+    for nom, t in R["muestras_dup"][:400]:
+        ws4.append([nom, t[I_CLAVE], t[I_DESC], t[I_MES], t[I_SAL],
+                    t[I_MOV], t[I_ALM], t[I_SUB]])
     ws4.column_dimensions["A"].width = 60
+    ws4.column_dimensions["C"].width = 44
 
     # ---------- Resumen ----------
     ws5 = wb.create_sheet("Resumen", 0)
