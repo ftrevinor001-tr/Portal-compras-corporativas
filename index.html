@@ -622,7 +622,7 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
   </div>
 </header>
 
-<input type="file" id="file" accept=".xlsx,.xlsm,.xls,.json" class="hidden">
+<input type="file" id="file" accept=".xlsx,.xlsm,.xls,.json,.csv" class="hidden">
 
 <div class="wrap hidden" id="pane-hist">
   <div class="hbar">
@@ -648,8 +648,9 @@ tfoot td{padding:10px 12px;font-size:12px;color:var(--muted);border:0}
   <div class="drop" id="drop">
     <div class="big">📦</div>
     <h2 id="dropTitle">Carga tu archivo de stock</h2>
-    <p>Arrastra aquí <strong>datos.json</strong> (el que genera «Actualizar consumos») o
-       <strong>Stock compras corporativas.xlsx</strong>, o haz clic para buscarlo.<br>
+    <p>Arrastra aquí el <strong>Stock compras corporativas.xlsx</strong> (corte nuevo),
+       el <strong>kardex de refacciones</strong> (actualiza el inventario sin correr nada más)
+       o el <strong>datos.json</strong>. También puedes hacer clic para buscarlo.<br>
        Todo se procesa en tu navegador; el archivo nunca sale de tu computadora.</p>
     <button class="btn primary" id="load2">📂 Seleccionar archivo</button>
   </div>
@@ -1011,16 +1012,100 @@ function readFile(file){
     fr.readAsText(file);
     return;
   }
+  /* Un CSV sólo puede ser el kardex de refacciones (RP03-04-A). */
+  if(/\.csv$/i.test(file.name)){
+    fr.onload = ev => aplicaKardex(ev.target.result, file.name, true);
+    fr.readAsText(file);
+    return;
+  }
   META = {archivo:file.name, bytes:file.size};
   fr.onload = ev => {
     try{
       const wb = XLSX.read(new Uint8Array(ev.target.result), {type:"array", cellDates:true});
+      /* Si lo que cargaste es el kardex de refacciones y no el Stock, lo que
+         interesa de ahí es la EXISTENCIA ACTUAL: se actualiza el inventario
+         sin tener que correr el proceso de consumos. */
+      if(esKardexRefacciones(wb)){ aplicaKardexWb(wb, file.name); return; }
       ingest(wb);
     }catch(err){
       alert("No se pudo leer el archivo.\n\n"+err.message);
     }
   };
   fr.readAsArrayBuffer(file);
+}
+
+/* ============ existencia desde el kardex de refacciones ============
+   La hoja Existencias del Stock no cubre el almacén de refacciones: reporta
+   cero. El kardex RP03-04-A sí trae EXISTENCIA ACTUAL, el stock del artículo
+   a la fecha de consulta. Cargando ese archivo aquí se refresca el inventario
+   en segundos, sin depender del proceso mensual de consumos. */
+function esKardexRefacciones(wb){
+  return (wb.SheetNames||[]).some(n => norm(n).startsWith("RP0304A"));
+}
+function aplicaExistencias(mapa, archivo, filas){
+  const n = Object.keys(mapa).length;
+  if(!n){ alert("Ese archivo no trae existencias que pueda leer.\n\n"+
+                "Debe ser el kardex RP03-04-A con la columna EXISTENCIA ACTUAL."); return; }
+  if(!MENSUAL){
+    alert("Primero hay que cargar el datos.json o el Stock: todavía no hay nada que actualizar.");
+    return;
+  }
+  MENSUAL.existencias = Object.assign({}, MENSUAL.existencias||{}, mapa);
+  MENSUAL.existenciasDe = archivo;
+  MENSUAL.existenciasFecha = new Date().toISOString();
+  if(ROWS.length){ aplicaSKU(ROWS); for(const r of ROWS) recalcula(r); renderAll(); }
+  const cambiadas = SKU ? (SKU.repuestas||0) : 0;
+  const delCorte = ROWS.filter(r=>r.fecha===LATEST && r.area==="REFACCIONES" && r.exiKardex).length;
+  alert(`Inventario de refacciones actualizado.\n\n`+
+        `${fmtN(filas)} movimientos leídos de ${archivo}\n`+
+        `${fmtN(n)} claves con existencia en el kardex\n`+
+        `${fmtN(delCorte)} claves del corte tomaron su existencia de aquí`+
+        (cambiadas ? ` (${fmtN(cambiadas)} cambiaron de valor)` : ` (ninguna cambió de valor)`)+
+        `\n\nNo hace falta correr el proceso de consumos.\n`+
+        `Para que el equipo lo vea, publícalo desde la pestaña Datos.`);
+}
+function aplicaKardexWb(wb, archivo){
+  const nom = (wb.SheetNames||[]).find(n => norm(n).startsWith("RP0304A")) || wb.SheetNames[0];
+  const aoa = XLSX.utils.sheet_to_json(wb.Sheets[nom], {header:1, defval:null, blankrows:false});
+  let cId=-1, cEx=-1, fila=-1;
+  for(let i=0;i<Math.min(aoa.length,40);i++){
+    const N=(aoa[i]||[]).map(norm);
+    const a=N.indexOf("CLAVE"), b=N.findIndex(h=>h.startsWith("EXISTENCIAACTUAL"));
+    if(a>=0 && b>=0){ cId=a; cEx=b; fila=i; break; }
+  }
+  if(fila<0){ alert("No encontré las columnas CLAVE y EXISTENCIA ACTUAL en ese kardex."); return; }
+  const mapa={}; let n=0;
+  for(let i=fila+1;i<aoa.length;i++){
+    const r=aoa[i]; if(!r) continue;
+    const id=r[cId]; if(id===null||id===undefined||String(id).trim()==="") continue;
+    const v=num(r[cEx]); if(v===null) continue;
+    mapa[String(id).trim()] = v; n++;
+  }
+  aplicaExistencias(mapa, archivo, n);
+}
+function aplicaKardex(texto, archivo){
+  const lineas = texto.split(/\r?\n/);
+  if(!lineas.length) return;
+  const corta = l => { const o=[]; let c="", q=false;
+    for(let i=0;i<l.length;i++){ const ch=l[i];
+      if(q){ if(ch==='"'){ if(l[i+1]==='"'){c+='"';i++;} else q=false; } else c+=ch; }
+      else if(ch==='"') q=true; else if(ch===","){ o.push(c); c=""; } else c+=ch; }
+    o.push(c); return o; };
+  const enc = corta(lineas[0].replace(/^\uFEFF/,"")).map(norm);
+  // el CSV del ERP trae encabezados internos: IDArticulo2 y PzasxUnidad5
+  const cId = enc.findIndex(h=>h.startsWith("IDARTICULO")||h==="CLAVE");
+  const cEx = enc.indexOf("PZASXUNIDAD5")>=0 ? enc.indexOf("PZASXUNIDAD5")
+            : enc.findIndex(h=>h.startsWith("EXISTENCIAACTUAL"));
+  if(cId<0 || cEx<0){ alert("Ese CSV no tiene la forma del kardex RP03-04-A."); return; }
+  const mapa={}; let n=0;
+  for(let i=1;i<lineas.length;i++){
+    if(!lineas[i].trim()) continue;
+    const c=corta(lineas[i]);
+    const id=(c[cId]||"").trim(); if(!id) continue;
+    const v=num(c[cEx]); if(v===null) continue;
+    mapa[id]=v; n++;
+  }
+  aplicaExistencias(mapa, archivo, n);
 }
 
 /* elige la hoja: preferimos la acumulada (trae Fecha) */
@@ -1207,9 +1292,16 @@ function aplicaSKU(all){
        casi todas. Si el corte trae cero pero el kardex sí tiene existencia,
        gana el kardex — si no, el área entera saldría como faltante.
        (Para insumos la hoja sí sirve y no se toca.) */
-    if(r.area === "REFACCIONES" && !(r.exi > 0) && exKardex){
+    if(r.area === "REFACCIONES" && exKardex){
       const e = exKardex[r.id];
-      if(e !== undefined && +e > 0){ r.exi = +e; r.exiKardex = true; repuestas++; }
+      // Gana el kardex si el corte trae cero (que es lo normal, porque la hoja
+      // Existencias no cubre ese almacén) o si acabas de cargar un kardex en
+      // esta sesión: ese dato es más fresco que el del corte.
+      const recien = !!(MENSUAL && MENSUAL.existenciasFecha);
+      if(e !== undefined && (!(r.exi > 0) || recien)){
+        if(+e !== r.exi) repuestas++;
+        r.exi = +e; r.exiKardex = true;
+      }
     }
   }
   SKU.repuestas = repuestas;
